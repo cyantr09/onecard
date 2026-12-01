@@ -51,7 +51,16 @@
 <script>
 'use strict';
 const W = 360, H = 600, R = 18, SPEED = 170, CARD_SPEED = 380, COOLDOWN = 0.6, DAMAGE = 10;
-const START_HAND = 7, SLOW_AT = 15, SLOW = 0.55, EMPTY_WAIT = 2, DROP_EVERY = 4, MAX_GROUND = 24, HUD = 132;
+const START_HAND = 7, SLOW_AT = 15, SLOW = 0.55, EMPTY_WAIT = 2, DROP_EVERY = 4, MAX_GROUND = 24, HUD = 148;
+const SLOW_TIME = 2;
+const SPECIAL = {
+  '2':{name:'2연발', color:'#35d0ff'},
+  'A':{name:'강속구', color:'#ff8a1f', damage:20, speed:1.5},
+  'J':{name:'둔화', color:'#66e04a'},
+  'Q':{name:'벽 반사', color:'#ff5fc8'},
+  'K':{name:'3연발', color:'#ffd21f'},
+  'JK':{name:'필살기', color:'#a65cff', damage:30, radius:18, size:2}
+};
 const PREFIX = 'onecard-brawl-';
 const $ = id => document.getElementById(id);
 const cv = $('cv'), ctx = cv.getContext('2d');
@@ -161,7 +170,7 @@ function drawCard() {
   return {r:['A','2','3','4','5','6','7','8','9','10','J','Q','K'][n % 13], s:'♠♥♦♣'[Math.floor(n / 13)]};
 }
 function newPlayer(y) {
-  return {x:W/2, y, hp:100, cd:0, empty:0, hand:Array.from({length:START_HAND}, drawCard)};
+  return {x:W/2, y, hp:100, cd:0, empty:0, slow:0, hand:Array.from({length:START_HAND}, drawCard)};
 }
 function dropCard(card, x, y) {
   state.ground.push({r:card.r, s:card.s, x:Math.min(W - 12, Math.max(12, x)), y:Math.min(H - 12, Math.max(12, y))});
@@ -181,12 +190,20 @@ function startRound() {
   wantRematch = [false, false];
   guestMove = {x:0, y:0};
   state = {
-    players:[newPlayer(H-90), newPlayer(90)], ground:[], drop:DROP_EVERY,
+    players:[newPlayer(H-90), newPlayer(90)], ground:[], pending:[], drop:DROP_EVERY,
     cards:[], count:3, winner:null, votes:[false, false]
   };
   playing = true;
   syncScreen();
   send({t:'state', s:state});
+}
+
+// ghost(분신)는 맞아도 먹지 않고, 빗나가도 바닥에 남지 않음
+function launch(i, card, angle, ghost) {
+  const p = state.players[i], sp = SPECIAL[card.r] || {};
+  const v = CARD_SPEED * (sp.speed || 1);
+  state.cards.push({r:card.r, s:card.s, x:p.x, y:p.y, vx:Math.cos(angle) * v, vy:Math.sin(angle) * v,
+    owner:i, ghost, bounce:card.r === 'Q' ? 1 : 0});
 }
 
 function throwCard(i, x, y) {
@@ -195,7 +212,14 @@ function throwCard(i, x, y) {
   if (p.cd > 0 || !p.hand.length || (!d.x && !d.y)) return;
   const card = p.hand.shift(); // 맨 앞 카드부터 던짐
   p.cd = COOLDOWN;
-  state.cards.push({r:card.r, s:card.s, x:p.x, y:p.y, vx:d.x * CARD_SPEED, vy:d.y * CARD_SPEED, owner:i});
+  const angle = Math.atan2(d.y, d.x);
+  if (card.r === '2') { // 두 번째 장은 분신
+    launch(i, card, angle - 0.052, false);
+    launch(i, card, angle + 0.052, true);
+  } else {
+    launch(i, card, angle, false);
+    if (card.r === 'K') for (const delay of [0.12, 0.24]) state.pending.push({t:delay, i, r:card.r, s:card.s, angle});
+  }
 }
 
 function step(dt) {
@@ -205,22 +229,34 @@ function step(dt) {
   state.players.forEach((p, i) => {
     // 방장 화면 기준: 0번은 아래 진영, 1번은 위 진영
     const minY = i === 0 ? H/2 + R : R, maxY = i === 0 ? H - R : H/2 - R;
-    const speed = SPEED * (p.hand.length >= SLOW_AT ? SLOW : 1);
+    const speed = SPEED * (p.hand.length >= SLOW_AT || p.slow > 0 ? SLOW : 1); // 감속은 중첩 안 됨
+    p.slow = Math.max(0, p.slow - dt);
     p.x = Math.min(W - R, Math.max(R, p.x + moves[i].x * speed * dt));
     p.y = Math.min(maxY, Math.max(minY, p.y + moves[i].y * speed * dt));
     p.cd = Math.max(0, p.cd - dt);
   });
+  state.pending = state.pending.filter(q => {
+    q.t -= dt;
+    if (q.t > 0) return true;
+    launch(q.i, q, q.angle, true);
+    return false;
+  });
   const hit = [false, false];
   state.cards = state.cards.filter(c => {
     c.x += c.vx * dt; c.y += c.vy * dt;
-    const target = 1 - c.owner, p = state.players[target];
-    if (Math.hypot(c.x - p.x, c.y - p.y) < R + 8) {
-      p.hp = Math.max(0, p.hp - DAMAGE);
-      p.hand.push({r:c.r, s:c.s}); // 맞으면 그 카드를 먹음
+    if (c.bounce > 0 && (c.x < 0 || c.x > W)) {
+      c.x = c.x < 0 ? -c.x : 2 * W - c.x;
+      c.vx = -c.vx; c.bounce--;
+    }
+    const target = 1 - c.owner, p = state.players[target], sp = SPECIAL[c.r] || {};
+    if (Math.hypot(c.x - p.x, c.y - p.y) < R + (sp.radius || 8)) {
+      p.hp = Math.max(0, p.hp - (sp.damage || DAMAGE));
+      if (c.r === 'J') p.slow = SLOW_TIME;
+      if (!c.ghost) p.hand.push({r:c.r, s:c.s}); // 맞으면 그 카드를 먹음
       hit[target] = true;
       return false;
     }
-    if (c.x < 0 || c.x > W || c.y < 0 || c.y > H) { dropCard(c, c.x, c.y); return false; }
+    if (c.x < 0 || c.x > W || c.y < 0 || c.y > H) { if (!c.ghost) dropCard(c, c.x, c.y); return false; }
     return true;
   });
   // 바닥 카드 줍기
@@ -244,7 +280,7 @@ function step(dt) {
     const a = state.players[0].hp, b = state.players[1].hp;
     if (a === 0 || b === 0) {
       state.winner = a === b ? -1 : (a > 0 ? 0 : 1);
-      state.cards = [];
+      state.cards = []; state.pending = [];
       syncScreen();
       send({t:'state', s:state});
     }
@@ -333,7 +369,11 @@ function drawHand(p, top, safe) {
   ctx.fillStyle = '#fff'; ctx.fillText('내 패 ' + n + '장' + (slow ? ' · 🐢 느려짐!' : ''), 98, top + 17);
   if (n) {
     drawFace(p.hand[0], 12, top + 32, 62, 88);
-    ctx.strokeStyle = '#ffcf3f'; ctx.lineWidth = 3; ctx.strokeRect(12, top + 32, 62, 88);
+    const sp = SPECIAL[p.hand[0].r];
+    ctx.strokeStyle = sp ? sp.color : '#ffcf3f'; ctx.lineWidth = sp ? 5 : 3; ctx.strokeRect(12, top + 32, 62, 88);
+    ctx.fillStyle = sp ? sp.color : '#cfe3d8'; ctx.textAlign = 'center'; ctx.font = 'bold 13px system-ui';
+    ctx.fillText(sp ? sp.name : '기본', 43, top + 135);
+    ctx.textAlign = 'left';
   } else {
     ctx.fillStyle = '#aaa'; ctx.fillText('충전 중...', 14, top + 76);
   }
@@ -345,7 +385,9 @@ function drawHand(p, top, safe) {
   for (let i = 0; i < rest; i++) {
     const card = p.hand[i + 1];
     const x = left + (i % per) * gap, y = top + (rows === 1 ? 48 : 32) + Math.floor(i / per) * (h + 3);
-    if (gap >= w) { drawFace(card, x, y, w, h); continue; }
+    const mark = SPECIAL[card.r];
+    const band = width => { if (mark) { ctx.fillStyle = mark.color; ctx.fillRect(x, y + h - 4, width, 4); } };
+    if (gap >= w) { drawFace(card, x, y, w, h); band(w); continue; }
     ctx.fillStyle = '#fff'; ctx.fillRect(x, y, w, h);
     ctx.strokeStyle = '#555'; ctx.lineWidth = 1; ctx.strokeRect(x, y, w, h);
     ctx.fillStyle = card.s === '♥' || card.s === '♦' ? '#d12f2f' : card.r === 'JK' ? '#7a3fc4' : '#161616';
@@ -353,6 +395,7 @@ function drawHand(p, top, safe) {
     const cx = x + Math.min(gap, w) / 2;
     ctx.fillText(card.r, cx, y + h * 0.3, Math.max(6, gap - 1));
     ctx.fillText(card.s, cx, y + h * 0.72);
+    band(Math.min(gap, w));
   }
   ctx.restore();
 }
@@ -400,6 +443,10 @@ function draw() {
   for (const c of state.cards) {
     const v = view(c);
     ctx.save(); ctx.translate(v.x, v.y); ctx.rotate(performance.now() / 60);
+    const sp = SPECIAL[c.r] || {}, k = sp.size || 1;
+    ctx.scale(k, k);
+    ctx.globalAlpha = c.ghost ? 0.65 : 1;
+    if (sp.color) { ctx.fillStyle = sp.color; ctx.fillRect(-13, -16, 26, 32); }
     drawFace(c, -9, -12, 18, 24);
     ctx.strokeStyle = c.owner === me ? '#4db8ff' : '#ff6b6b'; ctx.lineWidth = 2; ctx.strokeRect(-9, -12, 18, 24);
     ctx.restore();
@@ -411,7 +458,7 @@ function draw() {
     ctx.fillStyle = i === me ? '#4db8ff' : '#ff6b6b'; ctx.fillRect(60, y - 8, 2.4 * hp, 16);
     ctx.fillStyle = '#fff'; ctx.font = 'bold 12px system-ui';
     const n = state.players[i].hand.length;
-    ctx.fillText(name + ' ' + hp + ' · 패 ' + n + (n >= SLOW_AT ? ' 🐢' : ''), W/2, y);
+    ctx.fillText(name + ' ' + hp + ' · 패 ' + n + (n >= SLOW_AT || state.players[i].slow > 0 ? ' 🐢' : ''), W/2, y);
   });
 
   if (state.count > 0) {
