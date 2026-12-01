@@ -1,0 +1,398 @@
+<!doctype html>
+<html lang="ko">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1,maximum-scale=1,user-scalable=no,viewport-fit=cover">
+<title>원카드 대난투</title>
+<style>
+  *{box-sizing:border-box;margin:0;padding:0;-webkit-user-select:none;user-select:none;-webkit-tap-highlight-color:transparent}
+  html,body{width:100%;height:100%;overflow:hidden;background:#10261c;color:#fff;font-family:system-ui,sans-serif;overscroll-behavior:none}
+  canvas{position:fixed;inset:0;width:100%;height:100%;touch-action:none}
+  .screen{position:fixed;inset:0;display:flex;flex-direction:column;align-items:center;justify-content:center;gap:12px;padding:24px;background:#10261cf2;text-align:center}
+  .hidden{display:none}
+  h1{font-size:32px}
+  p{line-height:1.5;color:#cfe3d8}
+  button,input{width:100%;max-width:300px;padding:14px;border:0;border-radius:12px;font-size:17px}
+  button{background:#ffcf3f;color:#222;font-weight:700}
+  button:disabled{opacity:.5}
+  input{text-align:center;text-transform:uppercase;letter-spacing:3px;-webkit-user-select:text;user-select:text}
+  #code{font-size:34px;font-weight:800;letter-spacing:5px;-webkit-user-select:text;user-select:text}
+</style>
+</head>
+<body>
+<canvas id="cv"></canvas>
+
+<div id="menu" class="screen">
+  <h1>🃏 원카드 대난투</h1>
+  <p>패 먹다 폭발한 두 사람의<br>카드 던지기 대결</p>
+  <button id="create">방 만들기</button>
+  <input id="joinCode" maxlength="6" placeholder="방 코드" autocomplete="off">
+  <button id="join">참가하기</button>
+  <p id="msg"></p>
+</div>
+
+<div id="lobby" class="screen hidden">
+  <p>방 코드</p>
+  <div id="code"></div>
+  <button id="share">초대 링크 보내기</button>
+  <p id="lobbyMsg">상대를 기다리는 중...<br>이 화면을 닫지 마세요.</p>
+  <button class="leave">나가기</button>
+</div>
+
+<div id="result" class="screen hidden">
+  <h1 id="resultText"></h1>
+  <button id="rematch">재대결</button>
+  <p id="rematchMsg"></p>
+  <button class="leave">나가기</button>
+</div>
+
+<script src="https://unpkg.com/peerjs@1.5.4/dist/peerjs.min.js"></script>
+<script>
+'use strict';
+const W = 360, H = 600, R = 18, SPEED = 170, CARD_SPEED = 380, COOLDOWN = 0.6, DAMAGE = 10;
+const PREFIX = 'onecard-brawl-';
+const $ = id => document.getElementById(id);
+const cv = $('cv'), ctx = cv.getContext('2d');
+
+let peer = null, conn = null, isHost = false, state = null, playing = false;
+let lastRecv = 0, sendTimer = 0, wantRematch = [false, false];
+let guestMove = {x:0, y:0};
+let moveStick = null, aimStick = null;
+
+function show(name) {
+  for (const id of ['menu','lobby','result']) $(id).classList.toggle('hidden', id !== name);
+}
+
+/* ---------- 연결 ---------- */
+function reset(message) {
+  const oldPeer = peer;
+  peer = null; conn = null; state = null; playing = false;
+  moveStick = aimStick = null;
+  if (oldPeer) oldPeer.destroy();
+  $('create').disabled = $('join').disabled = false;
+  $('msg').textContent = message || '';
+  show('menu');
+}
+
+function randomCode() {
+  const chars = 'ABCDEFGHJKLMNPQRSTUVWXYZ23456789';
+  return Array.from({length:6}, () => chars[Math.floor(Math.random() * chars.length)]).join('');
+}
+
+function newPeer(id) {
+  if (typeof Peer === 'undefined') { reset('연결 도구를 불러오지 못했어요. 새로고침해 주세요.'); return null; }
+  const p = id ? new Peer(id) : new Peer();
+  p.on('error', e => {
+    if (p !== peer) return;
+    if (conn && conn.open) return;
+    reset(e.type === 'peer-unavailable' ? '방을 찾을 수 없어요.' : '연결에 실패했어요 (' + e.type + ')');
+  });
+  // 링크를 보내려고 다른 앱에 다녀오면 중개 서버 연결이 끊길 수 있음
+  p.on('disconnected', () => setTimeout(() => {
+    if (p === peer && !p.destroyed && p.disconnected) p.reconnect();
+  }, 1000));
+  return p;
+}
+
+function createRoom() {
+  reset();
+  isHost = true;
+  const code = randomCode();
+  peer = newPeer(PREFIX + code);
+  if (!peer) return;
+  $('create').disabled = $('join').disabled = true;
+  $('msg').textContent = '방을 만드는 중...';
+  peer.on('open', () => { $('code').textContent = code; show('lobby'); });
+  peer.on('connection', c => {
+    if (conn) { c.on('open', () => c.close()); return; } // 1대1: 세 번째 사람 거절
+    setupConn(c);
+  });
+}
+
+function joinRoom() {
+  const code = $('joinCode').value.trim().toUpperCase();
+  if (code.length !== 6) { $('msg').textContent = '방 코드 6자리를 입력해 주세요.'; return; }
+  reset();
+  isHost = false;
+  peer = newPeer();
+  if (!peer) return;
+  const mine = peer;
+  $('create').disabled = $('join').disabled = true;
+  $('msg').textContent = '접속하는 중...';
+  peer.on('open', () => { if (!conn) setupConn(peer.connect(PREFIX + code, {reliable:true})); });
+  setTimeout(() => {
+    if (peer === mine && !(conn && conn.open)) reset('접속 시간이 초과됐어요. 코드나 네트워크를 확인해 주세요.');
+  }, 15000);
+}
+
+function setupConn(c) {
+  conn = c;
+  c.on('open', () => {
+    if (c !== conn) return;
+    lastRecv = Date.now();
+    if (isHost) startRound();
+  });
+  c.on('data', d => { if (c === conn) onData(d); });
+  c.on('close', () => { if (c === conn) reset('상대와의 연결이 끊겼어요.'); });
+  c.on('error', () => { if (c === conn) reset('통신 오류가 발생했어요.'); });
+}
+
+function send(data) { if (conn && conn.open) conn.send(data); }
+
+function onData(d) {
+  if (!d || typeof d !== 'object') return;
+  lastRecv = Date.now();
+  if (isHost) {
+    if (d.t === 'move') guestMove = unit(d.x, d.y, false);
+    else if (d.t === 'throw') throwCard(1, d.x, d.y);
+    else if (d.t === 'rematch') vote(1);
+  } else if (d.t === 'state') {
+    state = d.s;
+    syncScreen();
+  }
+}
+
+/* ---------- 판정 (방장 기기에서만) ---------- */
+function unit(x, y, full) {
+  x = Number.isFinite(x) ? x : 0;
+  y = Number.isFinite(y) ? y : 0;
+  const len = Math.hypot(x, y);
+  if (len === 0) return {x:0, y:0};
+  const k = full || len > 1 ? 1 / len : 1;
+  return {x:x * k, y:y * k};
+}
+
+function startRound() {
+  wantRematch = [false, false];
+  guestMove = {x:0, y:0};
+  state = {
+    players:[{x:W/2, y:H-90, hp:100, cd:0}, {x:W/2, y:90, hp:100, cd:0}],
+    cards:[], count:3, winner:null, votes:[false, false]
+  };
+  playing = true;
+  syncScreen();
+  send({t:'state', s:state});
+}
+
+function throwCard(i, x, y) {
+  if (!state || state.count > 0 || state.winner !== null) return;
+  const p = state.players[i], d = unit(x, y, true);
+  if (p.cd > 0 || (!d.x && !d.y)) return;
+  p.cd = COOLDOWN;
+  state.cards.push({x:p.x, y:p.y, vx:d.x * CARD_SPEED, vy:d.y * CARD_SPEED, owner:i});
+}
+
+function step(dt) {
+  if (!state || state.winner !== null) return;
+  if (state.count > 0) { state.count = Math.max(0, state.count - dt); return; }
+  const moves = [moveStick ? moveStick.v : {x:0, y:0}, guestMove];
+  state.players.forEach((p, i) => {
+    // 방장 화면 기준: 0번은 아래 진영, 1번은 위 진영
+    const minY = i === 0 ? H/2 + R : R, maxY = i === 0 ? H - R : H/2 - R;
+    p.x = Math.min(W - R, Math.max(R, p.x + moves[i].x * SPEED * dt));
+    p.y = Math.min(maxY, Math.max(minY, p.y + moves[i].y * SPEED * dt));
+    p.cd = Math.max(0, p.cd - dt);
+  });
+  const hit = [false, false];
+  state.cards = state.cards.filter(c => {
+    c.x += c.vx * dt; c.y += c.vy * dt;
+    const target = 1 - c.owner, p = state.players[target];
+    if (Math.hypot(c.x - p.x, c.y - p.y) < R + 8) {
+      p.hp = Math.max(0, p.hp - DAMAGE);
+      hit[target] = true;
+      return false;
+    }
+    return c.x > -20 && c.x < W + 20 && c.y > -20 && c.y < H + 20;
+  });
+  if (hit[0] || hit[1]) {
+    const a = state.players[0].hp, b = state.players[1].hp;
+    if (a === 0 || b === 0) {
+      state.winner = a === b ? -1 : (a > 0 ? 0 : 1);
+      state.cards = [];
+      syncScreen();
+      send({t:'state', s:state});
+    }
+  }
+}
+
+function vote(i) {
+  if (!state || state.winner === null) return;
+  wantRematch[i] = true;
+  state.votes = wantRematch.slice();
+  if (wantRematch[0] && wantRematch[1]) { startRound(); return; }
+  syncScreen();
+  send({t:'state', s:state});
+}
+
+function syncScreen() {
+  if (!state) return;
+  playing = true;
+  const me = isHost ? 0 : 1;
+  if (state.winner === null) { show(null); return; }
+  moveStick = aimStick = null;
+  $('resultText').textContent = state.winner === -1 ? '무승부!' : state.winner === me ? '🎉 승리!' : '💥 패배...';
+  $('rematch').disabled = state.votes[me];
+  $('rematchMsg').textContent = state.votes[me] ? '상대의 선택을 기다리는 중...' : state.votes[1 - me] ? '상대가 재대결을 원해요!' : '';
+  show('result');
+}
+
+/* ---------- 터치 조작: 왼쪽 이동, 오른쪽 조준 후 떼면 발사 ---------- */
+const STICK = 50;
+function makeStick(e) { return {id:e.pointerId, ox:e.clientX, oy:e.clientY, x:e.clientX, y:e.clientY, v:{x:0, y:0}}; }
+function updateStick(s, e) {
+  s.x = e.clientX; s.y = e.clientY;
+  s.v = unit((s.x - s.ox) / STICK, (s.y - s.oy) / STICK, false);
+}
+cv.addEventListener('pointerdown', e => {
+  e.preventDefault();
+  if (!playing || !state || state.winner !== null) return;
+  const left = e.clientX < innerWidth / 2;
+  if (left && !moveStick) moveStick = makeStick(e);
+  else if (!left && !aimStick) aimStick = makeStick(e);
+  else return;
+  cv.setPointerCapture(e.pointerId);
+});
+cv.addEventListener('pointermove', e => {
+  for (const s of [moveStick, aimStick]) if (s && s.id === e.pointerId) updateStick(s, e);
+});
+function endPointer(e, cancelled) {
+  if (moveStick && moveStick.id === e.pointerId) moveStick = null;
+  if (aimStick && aimStick.id === e.pointerId) {
+    const s = aimStick; aimStick = null;
+    if (cancelled || !state) return;
+    updateStick(s, e);
+    let dx = s.x - s.ox, dy = s.y - s.oy;
+    // 내 화면 좌표를 게임 좌표로 변환 (참가자는 화면이 180도 회전)
+    const flip = isHost ? 1 : -1;
+    if (Math.hypot(dx, dy) < 12) { // 짧게 탭하면 자동 조준
+      const me = state.players[isHost ? 0 : 1], foe = state.players[isHost ? 1 : 0];
+      dx = foe.x - me.x; dy = foe.y - me.y;
+    } else { dx *= flip; dy *= flip; }
+    if (isHost) throwCard(0, dx, dy); else send({t:'throw', x:dx, y:dy});
+  }
+}
+cv.addEventListener('pointerup', e => endPointer(e, false));
+cv.addEventListener('pointercancel', e => endPointer(e, true));
+
+/* ---------- 그리기 ---------- */
+function resize() {
+  const dpr = window.devicePixelRatio || 1;
+  cv.width = innerWidth * dpr; cv.height = innerHeight * dpr;
+  ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+}
+addEventListener('resize', resize);
+resize();
+
+function draw() {
+  ctx.clearRect(0, 0, innerWidth, innerHeight);
+  if (!state) return;
+  const me = isHost ? 0 : 1;
+  const scale = Math.min(innerWidth / W, innerHeight / H);
+  const ox = (innerWidth - W * scale) / 2, oy = (innerHeight - H * scale) / 2;
+  const view = o => isHost ? {x:o.x, y:o.y} : {x:W - o.x, y:H - o.y}; // 나는 항상 아래쪽
+
+  ctx.save();
+  ctx.translate(ox, oy); ctx.scale(scale, scale);
+  ctx.fillStyle = '#1d5c40'; ctx.fillRect(0, 0, W, H);
+  ctx.strokeStyle = '#ffffff55'; ctx.lineWidth = 2;
+  ctx.setLineDash([8, 8]); ctx.beginPath(); ctx.moveTo(0, H/2); ctx.lineTo(W, H/2); ctx.stroke(); ctx.setLineDash([]);
+  ctx.textAlign = 'center'; ctx.textBaseline = 'middle';
+
+  state.players.forEach((p, i) => {
+    const v = view(p);
+    ctx.fillStyle = i === me ? '#4db8ff' : '#ff6b6b';
+    ctx.beginPath(); ctx.arc(v.x, v.y, R, 0, Math.PI * 2); ctx.fill();
+    ctx.fillStyle = '#fff'; ctx.font = '22px system-ui';
+    ctx.fillText(i === me ? '😤' : '😡', v.x, v.y + 1);
+  });
+
+  for (const c of state.cards) {
+    const v = view(c);
+    ctx.save(); ctx.translate(v.x, v.y); ctx.rotate(performance.now() / 60);
+    ctx.fillStyle = '#fff'; ctx.fillRect(-7, -10, 14, 20);
+    ctx.fillStyle = c.owner === me ? '#0077cc' : '#d12f2f';
+    ctx.font = '12px system-ui'; ctx.fillText('♠', 0, 0);
+    ctx.restore();
+  }
+
+  [[1 - me, 18, '상대'], [me, H - 18, '나']].forEach(([i, y, name]) => {
+    const hp = state.players[i].hp;
+    ctx.fillStyle = '#0008'; ctx.fillRect(60, y - 8, 240, 16);
+    ctx.fillStyle = i === me ? '#4db8ff' : '#ff6b6b'; ctx.fillRect(60, y - 8, 2.4 * hp, 16);
+    ctx.fillStyle = '#fff'; ctx.font = 'bold 12px system-ui';
+    ctx.fillText(name + ' ' + hp, W/2, y);
+  });
+
+  if (state.count > 0) {
+    ctx.fillStyle = '#fff'; ctx.font = 'bold 72px system-ui';
+    ctx.fillText(Math.ceil(state.count), W/2, H/2 - 40);
+    ctx.font = '15px system-ui';
+    ctx.fillText('왼쪽 드래그: 이동', W/2, H/2 + 30);
+    ctx.fillText('오른쪽 드래그 후 떼기: 조준 발사 / 탭: 자동 조준', W/2, H/2 + 55);
+  }
+
+  if (aimStick && Math.hypot(aimStick.x - aimStick.ox, aimStick.y - aimStick.oy) >= 12) {
+    const v = view(state.players[me]), d = unit(aimStick.x - aimStick.ox, aimStick.y - aimStick.oy, true);
+    ctx.strokeStyle = '#ffcf3f'; ctx.lineWidth = 3;
+    ctx.beginPath(); ctx.moveTo(v.x, v.y); ctx.lineTo(v.x + d.x * 100, v.y + d.y * 100); ctx.stroke();
+  }
+  ctx.restore();
+
+  for (const s of [moveStick, aimStick]) {
+    if (!s) continue;
+    ctx.fillStyle = '#ffffff22';
+    ctx.beginPath(); ctx.arc(s.ox, s.oy, STICK, 0, Math.PI * 2); ctx.fill();
+    ctx.fillStyle = '#ffffff77';
+    ctx.beginPath(); ctx.arc(s.ox + s.v.x * STICK, s.oy + s.v.y * STICK, 20, 0, Math.PI * 2); ctx.fill();
+  }
+}
+
+/* ---------- 루프 ---------- */
+let prev = performance.now();
+function loop(now) {
+  const dt = Math.min(0.033, Math.max(0, (now - prev) / 1000));
+  prev = now;
+  if (playing && isHost) step(dt);
+  draw();
+  requestAnimationFrame(loop);
+}
+requestAnimationFrame(loop);
+
+// 초당 약 30번 동기화
+setInterval(() => {
+  if (!playing || !conn || !conn.open) return;
+  if (Date.now() - lastRecv > 8000) { reset('상대의 응답이 없어요.'); return; }
+  const backlog = conn.dataChannel ? conn.dataChannel.bufferedAmount : 0;
+  if (backlog > 64000) return;
+  if (isHost) send({t:'state', s:state});
+  else {
+    // 참가자는 180도 회전된 화면이므로 방향을 뒤집어 전송
+    const v = moveStick ? moveStick.v : {x:0, y:0};
+    send({t:'move', x:-v.x, y:-v.y});
+  }
+}, 33);
+
+$('create').onclick = createRoom;
+$('join').onclick = joinRoom;
+$('rematch').onclick = () => {
+  if (isHost) vote(0);
+  else { send({t:'rematch'}); $('rematch').disabled = true; }
+};
+document.querySelectorAll('.leave').forEach(b => b.onclick = () => reset());
+$('share').onclick = async () => {
+  const url = location.origin + location.pathname + '?room=' + $('code').textContent;
+  try {
+    if (navigator.share) await navigator.share({title:'원카드 대난투', url});
+    else { await navigator.clipboard.writeText(url); $('lobbyMsg').textContent = '링크를 복사했어요.'; }
+  } catch (e) {
+    if (e.name !== 'AbortError') $('lobbyMsg').textContent = '방 코드를 직접 알려주세요.';
+  }
+};
+const invited = new URLSearchParams(location.search).get('room');
+if (invited) {
+  $('joinCode').value = invited.slice(0, 6).toUpperCase();
+  $('msg').textContent = '초대받았어요! 참가하기를 눌러주세요.';
+}
+</script>
+</body>
+</html>
