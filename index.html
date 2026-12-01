@@ -5,6 +5,7 @@
 <meta name="viewport" content="width=device-width,initial-scale=1,maximum-scale=1,user-scalable=no,viewport-fit=cover">
 <title>원카드 대난투</title>
 <style>
+  :root{--safe:env(safe-area-inset-bottom,0px)}
   *{box-sizing:border-box;margin:0;padding:0;-webkit-user-select:none;user-select:none;-webkit-tap-highlight-color:transparent}
   html,body{width:100%;height:100%;overflow:hidden;background:#10261c;color:#fff;font-family:system-ui,sans-serif;overscroll-behavior:none}
   canvas{position:fixed;inset:0;width:100%;height:100%;touch-action:none}
@@ -50,6 +51,7 @@
 <script>
 'use strict';
 const W = 360, H = 600, R = 18, SPEED = 170, CARD_SPEED = 380, COOLDOWN = 0.6, DAMAGE = 10;
+const START_HAND = 7, SLOW_AT = 15, SLOW = 0.55, EMPTY_WAIT = 2, DROP_EVERY = 4, MAX_GROUND = 24, HUD = 132;
 const PREFIX = 'onecard-brawl-';
 const $ = id => document.getElementById(id);
 const cv = $('cv'), ctx = cv.getContext('2d');
@@ -153,6 +155,19 @@ function onData(d) {
 }
 
 /* ---------- 판정 (방장 기기에서만) ---------- */
+function drawCard() {
+  const n = Math.floor(Math.random() * 54);
+  if (n >= 52) return {r:'JK', s:'★'};
+  return {r:['A','2','3','4','5','6','7','8','9','10','J','Q','K'][n % 13], s:'♠♥♦♣'[Math.floor(n / 13)]};
+}
+function newPlayer(y) {
+  return {x:W/2, y, hp:100, cd:0, empty:0, hand:Array.from({length:START_HAND}, drawCard)};
+}
+function dropCard(card, x, y) {
+  state.ground.push({r:card.r, s:card.s, x:Math.min(W - 12, Math.max(12, x)), y:Math.min(H - 12, Math.max(12, y))});
+  if (state.ground.length > MAX_GROUND) state.ground.shift();
+}
+
 function unit(x, y, full) {
   x = Number.isFinite(x) ? x : 0;
   y = Number.isFinite(y) ? y : 0;
@@ -166,7 +181,7 @@ function startRound() {
   wantRematch = [false, false];
   guestMove = {x:0, y:0};
   state = {
-    players:[{x:W/2, y:H-90, hp:100, cd:0}, {x:W/2, y:90, hp:100, cd:0}],
+    players:[newPlayer(H-90), newPlayer(90)], ground:[], drop:DROP_EVERY,
     cards:[], count:3, winner:null, votes:[false, false]
   };
   playing = true;
@@ -177,9 +192,10 @@ function startRound() {
 function throwCard(i, x, y) {
   if (!state || state.count > 0 || state.winner !== null) return;
   const p = state.players[i], d = unit(x, y, true);
-  if (p.cd > 0 || (!d.x && !d.y)) return;
+  if (p.cd > 0 || !p.hand.length || (!d.x && !d.y)) return;
+  const card = p.hand.shift(); // 맨 앞 카드부터 던짐
   p.cd = COOLDOWN;
-  state.cards.push({x:p.x, y:p.y, vx:d.x * CARD_SPEED, vy:d.y * CARD_SPEED, owner:i});
+  state.cards.push({r:card.r, s:card.s, x:p.x, y:p.y, vx:d.x * CARD_SPEED, vy:d.y * CARD_SPEED, owner:i});
 }
 
 function step(dt) {
@@ -189,8 +205,9 @@ function step(dt) {
   state.players.forEach((p, i) => {
     // 방장 화면 기준: 0번은 아래 진영, 1번은 위 진영
     const minY = i === 0 ? H/2 + R : R, maxY = i === 0 ? H - R : H/2 - R;
-    p.x = Math.min(W - R, Math.max(R, p.x + moves[i].x * SPEED * dt));
-    p.y = Math.min(maxY, Math.max(minY, p.y + moves[i].y * SPEED * dt));
+    const speed = SPEED * (p.hand.length >= SLOW_AT ? SLOW : 1);
+    p.x = Math.min(W - R, Math.max(R, p.x + moves[i].x * speed * dt));
+    p.y = Math.min(maxY, Math.max(minY, p.y + moves[i].y * speed * dt));
     p.cd = Math.max(0, p.cd - dt);
   });
   const hit = [false, false];
@@ -199,11 +216,30 @@ function step(dt) {
     const target = 1 - c.owner, p = state.players[target];
     if (Math.hypot(c.x - p.x, c.y - p.y) < R + 8) {
       p.hp = Math.max(0, p.hp - DAMAGE);
+      p.hand.push({r:c.r, s:c.s}); // 맞으면 그 카드를 먹음
       hit[target] = true;
       return false;
     }
-    return c.x > -20 && c.x < W + 20 && c.y > -20 && c.y < H + 20;
+    if (c.x < 0 || c.x > W || c.y < 0 || c.y > H) { dropCard(c, c.x, c.y); return false; }
+    return true;
   });
+  // 바닥 카드 줍기
+  state.ground = state.ground.filter(g => {
+    const p = state.players.find(p => Math.hypot(g.x - p.x, g.y - p.y) < R + 10);
+    if (p) p.hand.push({r:g.r, s:g.s});
+    return !p;
+  });
+  // 패가 0장이면 잠시 뒤 한 장 지급
+  for (const p of state.players) {
+    p.empty = p.hand.length ? 0 : p.empty + dt;
+    if (p.empty >= EMPTY_WAIT) { p.hand.push(drawCard()); p.empty = 0; }
+  }
+  // 일정 시간마다 양쪽 진영에 새 카드
+  state.drop -= dt;
+  if (state.drop <= 0) {
+    state.drop = DROP_EVERY;
+    for (const top of [0, H/2]) dropCard(drawCard(), 30 + Math.random() * (W - 60), top + 40 + Math.random() * (H/2 - 80));
+  }
   if (hit[0] || hit[1]) {
     const a = state.players[0].hp, b = state.players[1].hp;
     if (a === 0 || b === 0) {
@@ -275,6 +311,52 @@ cv.addEventListener('pointerup', e => endPointer(e, false));
 cv.addEventListener('pointercancel', e => endPointer(e, true));
 
 /* ---------- 그리기 ---------- */
+function drawFace(card, x, y, w, h) {
+  ctx.save();
+  ctx.fillStyle = '#fff'; ctx.fillRect(x, y, w, h);
+  ctx.strokeStyle = '#555'; ctx.lineWidth = 1; ctx.strokeRect(x, y, w, h);
+  ctx.fillStyle = card.s === '♥' || card.s === '♦' ? '#d12f2f' : card.r === 'JK' ? '#7a3fc4' : '#161616';
+  ctx.textAlign = 'center'; ctx.textBaseline = 'middle';
+  ctx.font = 'bold ' + Math.round(w * 0.5) + 'px system-ui';
+  ctx.fillText(card.r, x + w/2, y + h * 0.32);
+  ctx.fillText(card.s, x + w/2, y + h * 0.72);
+  ctx.restore();
+}
+
+// 화면 하단: 왼쪽은 다음에 날아갈 카드, 오른쪽은 이어지는 패 (던지는 순서)
+function drawHand(p, top, safe) {
+  const n = p.hand.length, slow = n >= SLOW_AT;
+  ctx.save();
+  ctx.fillStyle = slow ? '#4a1d1d' : '#0b1a13'; ctx.fillRect(0, top, innerWidth, HUD + safe);
+  ctx.textBaseline = 'middle'; ctx.textAlign = 'left'; ctx.font = 'bold 13px system-ui';
+  ctx.fillStyle = '#ffcf3f'; ctx.fillText('다음 카드', 12, top + 17);
+  ctx.fillStyle = '#fff'; ctx.fillText('내 패 ' + n + '장' + (slow ? ' · 🐢 느려짐!' : ''), 98, top + 17);
+  if (n) {
+    drawFace(p.hand[0], 12, top + 32, 62, 88);
+    ctx.strokeStyle = '#ffcf3f'; ctx.lineWidth = 3; ctx.strokeRect(12, top + 32, 62, 88);
+  } else {
+    ctx.fillStyle = '#aaa'; ctx.fillText('충전 중...', 14, top + 76);
+  }
+  // 장수가 많으면 여러 줄로 겹치고, 숫자와 무늬는 왼쪽에 표시
+  const left = 98, rest = n - 1, areaW = innerWidth - left - 10;
+  const rows = rest > 24 ? 3 : rest > 7 ? 2 : 1;
+  const per = Math.ceil(rest / rows), h = [58, 42, 28][rows - 1], w = 34;
+  const gap = per > 1 ? Math.min(w + 3, (areaW - w) / (per - 1)) : 0;
+  for (let i = 0; i < rest; i++) {
+    const card = p.hand[i + 1];
+    const x = left + (i % per) * gap, y = top + (rows === 1 ? 48 : 32) + Math.floor(i / per) * (h + 3);
+    if (gap >= w) { drawFace(card, x, y, w, h); continue; }
+    ctx.fillStyle = '#fff'; ctx.fillRect(x, y, w, h);
+    ctx.strokeStyle = '#555'; ctx.lineWidth = 1; ctx.strokeRect(x, y, w, h);
+    ctx.fillStyle = card.s === '♥' || card.s === '♦' ? '#d12f2f' : card.r === 'JK' ? '#7a3fc4' : '#161616';
+    ctx.font = 'bold ' + Math.max(8, Math.min(13, gap)) + 'px system-ui'; ctx.textAlign = 'center';
+    const cx = x + Math.min(gap, w) / 2;
+    ctx.fillText(card.r, cx, y + h * 0.3, Math.max(6, gap - 1));
+    ctx.fillText(card.s, cx, y + h * 0.72);
+  }
+  ctx.restore();
+}
+
 function resize() {
   const dpr = window.devicePixelRatio || 1;
   cv.width = innerWidth * dpr; cv.height = innerHeight * dpr;
@@ -287,8 +369,10 @@ function draw() {
   ctx.clearRect(0, 0, innerWidth, innerHeight);
   if (!state) return;
   const me = isHost ? 0 : 1;
-  const scale = Math.min(innerWidth / W, innerHeight / H);
-  const ox = (innerWidth - W * scale) / 2, oy = (innerHeight - H * scale) / 2;
+  const safe = parseFloat(getComputedStyle(document.documentElement).getPropertyValue('--safe')) || 0;
+  const fieldH = innerHeight - HUD - safe; // 아래쪽은 내 패 영역
+  const scale = Math.min(innerWidth / W, fieldH / H);
+  const ox = (innerWidth - W * scale) / 2, oy = (fieldH - H * scale) / 2;
   const view = o => isHost ? {x:o.x, y:o.y} : {x:W - o.x, y:H - o.y}; // 나는 항상 아래쪽
 
   ctx.save();
@@ -297,6 +381,13 @@ function draw() {
   ctx.strokeStyle = '#ffffff55'; ctx.lineWidth = 2;
   ctx.setLineDash([8, 8]); ctx.beginPath(); ctx.moveTo(0, H/2); ctx.lineTo(W, H/2); ctx.stroke(); ctx.setLineDash([]);
   ctx.textAlign = 'center'; ctx.textBaseline = 'middle';
+
+  for (const g of state.ground) {
+    const v = view(g);
+    ctx.globalAlpha = 0.8;
+    drawFace(g, v.x - 9, v.y - 12, 18, 24);
+    ctx.globalAlpha = 1;
+  }
 
   state.players.forEach((p, i) => {
     const v = view(p);
@@ -309,9 +400,8 @@ function draw() {
   for (const c of state.cards) {
     const v = view(c);
     ctx.save(); ctx.translate(v.x, v.y); ctx.rotate(performance.now() / 60);
-    ctx.fillStyle = '#fff'; ctx.fillRect(-7, -10, 14, 20);
-    ctx.fillStyle = c.owner === me ? '#0077cc' : '#d12f2f';
-    ctx.font = '12px system-ui'; ctx.fillText('♠', 0, 0);
+    drawFace(c, -9, -12, 18, 24);
+    ctx.strokeStyle = c.owner === me ? '#4db8ff' : '#ff6b6b'; ctx.lineWidth = 2; ctx.strokeRect(-9, -12, 18, 24);
     ctx.restore();
   }
 
@@ -320,7 +410,8 @@ function draw() {
     ctx.fillStyle = '#0008'; ctx.fillRect(60, y - 8, 240, 16);
     ctx.fillStyle = i === me ? '#4db8ff' : '#ff6b6b'; ctx.fillRect(60, y - 8, 2.4 * hp, 16);
     ctx.fillStyle = '#fff'; ctx.font = 'bold 12px system-ui';
-    ctx.fillText(name + ' ' + hp, W/2, y);
+    const n = state.players[i].hand.length;
+    ctx.fillText(name + ' ' + hp + ' · 패 ' + n + (n >= SLOW_AT ? ' 🐢' : ''), W/2, y);
   });
 
   if (state.count > 0) {
@@ -337,6 +428,8 @@ function draw() {
     ctx.beginPath(); ctx.moveTo(v.x, v.y); ctx.lineTo(v.x + d.x * 100, v.y + d.y * 100); ctx.stroke();
   }
   ctx.restore();
+
+  drawHand(state.players[me], innerHeight - HUD - safe, safe);
 
   for (const s of [moveStick, aimStick]) {
     if (!s) continue;
